@@ -1,0 +1,19 @@
+
+  {"$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cgm-v59-ops-worker",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-29",
+  "observability": {
+    "enabled": true
+  },
+  "kv_namespaces": [
+    {
+      "binding": "CGM_KV",
+      "id": "778666604ed841eb98bc6dc825df6846"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/1 * * * *", "0 17 * * *"]
+  }
+}
+
