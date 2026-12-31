@@ -1,161 +1,188 @@
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, PUT, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-CGM-Signature-SHA256",
-};
+// cgm-v59-ops-worker (src/worker.js)
+// Cocok dengan wrangler.jsonc:
+//   - name: "cgm-v59-ops-worker"
+//   - main: "src/worker.js"
+//   - kv_namespaces binding: env.CGM_KV (id: 778666604ed841eb98bc6dc825df6846)
+//   - triggers.crons: ["*/1 * * * *", "0 17 * * *"]
+//
+// Rute HTTP:
+//   GET  /api/v1/market/quotes    -> status live Worker + rollover + FX
+//   POST /api/v1/ledger/bucket    -> upsert 1-minute bucket (maks 1440 / 24 jam)
+//   GET  /api/v1/ledger/24h       -> ambil riwayat 24 jam terakhir dari CGM_KV
+//   POST /api/v1/console/signoff  -> catat audit sign-off harian
 
-function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), {
+const STATE_KEY = "cgm_v59_live_state";
+const ROLLOVER_KEY = "cgm_v59_last_rollover";
+const LEDGER_KEY = "cgm_v59_ledger_24h_buckets";
+const AUDIT_KEY = "cgm_v59_audit_signoffs";
+const MAX_BUCKETS_24H = 1440;
+
+function corsHeaders(request) {
+  return {
+    "Access-Control-Allow-Origin": request ? (request.headers.get("Origin") || "*") : "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-CGM-Signature",
+    "Content-Type": "application/json",
+  };
+}
+
+function getWibDateString(date = new Date()) {
+  const wib = new Date(date.getTime() + 7 * 3600 * 1000);
+  return wib.toISOString().slice(0, 10);
+}
+
+function jsonResponse(payload, status, request) {
+  return new Response(JSON.stringify(payload), {
     status,
-    headers: {
-      "Content-Type": "application/json",
-      ...CORS_HEADERS,
-    },
+    headers: corsHeaders(request),
   });
 }
 
-async function runSimulationTick(env) {
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const wibDate = new Date(nowMs + 7 * 3600 * 1000).toISOString().slice(0, 10);
+async function readJsonKv(env, key, fallback) {
+  if (!env.CGM_KV) return fallback;
+  const raw = await env.CGM_KV.get(key);
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
 
-  const rawState = await env.CGM_KV.get("cutoff:state:latest");
-  const rawRollover = await env.CGM_KV.get("capital:float:rollover");
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
 
-  const prev = rawState
-    ? JSON.parse(rawState)
-    : {
-        ts: nowIso,
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders(request) });
+    }
+
+    if (!env.CGM_KV) {
+      return jsonResponse({ ok: false, error: "MISSING_CGM_KV_BINDING" }, 500, request);
+    }
+
+    // 1. Endpoint Live State & Quotes (untuk polling CGM Console)
+    if (url.pathname === "/api/v1/market/quotes" && request.method === "GET") {
+      const state = await readJsonKv(env, STATE_KEY, {
         mode: "LIVE",
         ccy: "IDR",
         gate02Ks: false,
-        ticks: 1258,
-        reconDelta: -60,
-        gmvExecuted: 836752577,
-        netPnlDaily: 27907150,
+        ticks: 0,
+        reconDelta: 0,
+        gmvExecuted: 0,
+        netPnlDaily: 0,
         activeUnits: ["UNIT_01", "UNIT_02", "UNIT_03"],
-      };
+        lastWibDate: getWibDateString(),
+        ts: new Date().toISOString(),
+      });
+      const rollover = await readJsonKv(env, ROLLOVER_KEY, {
+        ts: state.ts,
+        reserveLocked: state.netPnlDaily || 0,
+        reinvestAllocated: 0,
+        marginFloorPct: 12,
+        bundlingPaused: false,
+      });
 
-  const prevRollover = rawRollover
-    ? JSON.parse(rawRollover)
-    : {
-        ts: nowIso,
-        reserveLocked: 27907150,
+      return jsonResponse(
+        {
+          ok: true,
+          source: "CLOUDFLARE_WORKER_KV",
+          lastCron: state.ts || null,
+          state,
+          rollover,
+        },
+        200,
+        request
+      );
+    }
+
+    // 2. Endpoint Simpan / Upsert 1-Minute Bucket (24h Rolling Ledger)
+    if (url.pathname === "/api/v1/ledger/bucket" && request.method === "POST") {
+      const body = await request.json().catch(() => null);
+      const bucket = body && body.bucket;
+      if (!bucket || !bucket.bucketKey) {
+        return jsonResponse({ ok: false, error: "INVALID_BUCKET" }, 400, request);
+      }
+
+      const list = await readJsonKv(env, LEDGER_KEY, []);
+      const filtered = list.filter(
+        (item) => !(item.bucketKey === bucket.bucketKey && item.mode === bucket.mode)
+      );
+      filtered.unshift({
+        ...bucket,
+        syncedAt: new Date().toISOString(),
+      });
+      if (filtered.length > MAX_BUCKETS_24H) filtered.length = MAX_BUCKETS_24H;
+
+      await env.CGM_KV.put(LEDGER_KEY, JSON.stringify(filtered));
+      return jsonResponse({ ok: true, count: filtered.length }, 200, request);
+    }
+
+    // 3. Endpoint Ambil Riwayat 24 Jam Penuh
+    if (url.pathname === "/api/v1/ledger/24h" && request.method === "GET") {
+      const rows = await readJsonKv(env, LEDGER_KEY, []);
+      return jsonResponse({ ok: true, count: rows.length, rows }, 200, request);
+    }
+
+    // 4. Endpoint Sign-Off Audit Harian dari Console
+    if (url.pathname === "/api/v1/console/signoff" && request.method === "POST") {
+      const body = await request.json().catch(() => null);
+      const list = await readJsonKv(env, AUDIT_KEY, []);
+      const entry = {
+        id: `AUD-${Date.now()}`,
+        at: new Date().toISOString(),
+        dateWib: getWibDateString(),
+        actor: (body && body.actor) || "TABLET_CONSOLE",
+        action: (body && body.action) || "DAILY_SIGNOFF",
+        note: (body && body.note) || "",
+      };
+      list.unshift(entry);
+      if (list.length > 90) list.length = 90;
+      await env.CGM_KV.put(AUDIT_KEY, JSON.stringify(list));
+      return jsonResponse({ ok: true, entry }, 200, request);
+    }
+
+    return jsonResponse({ ok: false, error: "NOT_FOUND", path: url.pathname }, 404, request);
+  },
+
+  async scheduled(event, env, ctx) {
+    if (!env.CGM_KV) return;
+    const now = new Date();
+    const todayWib = getWibDateString(now);
+
+    const state = await readJsonKv(env, STATE_KEY, {
+      mode: "LIVE",
+      ccy: "IDR",
+      gate02Ks: false,
+      ticks: 0,
+      reconDelta: 0,
+      gmvExecuted: 0,
+      netPnlDaily: 0,
+      activeUnits: ["UNIT_01", "UNIT_02", "UNIT_03"],
+      lastWibDate: todayWib,
+      ts: now.toISOString(),
+    });
+
+    // Cron 00:00 WIB ("0 17 * * *" UTC): Daily Rollover Lock
+    if (event.cron === "0 17 * * *") {
+      const rollover = {
+        ts: now.toISOString(),
+        dateWib: state.lastWibDate || todayWib,
+        reserveLocked: Number(state.netPnlDaily || 0),
         reinvestAllocated: 0,
         marginFloorPct: 12,
         bundlingPaused: false,
       };
-
-  // Hitung 1 tick simulasi deterministik ringan
-  const nextTicks = (prev.ticks || 0) + 1;
-  const gmvStep = 150000 + (nextTicks % 7) * 25000;
-  const pnlStep = Math.round(gmvStep * 0.0334); // ~3.34% net margin
-
-  const nextState = {
-    ...prev,
-    ts: nowIso,
-    ticks: nextTicks,
-    gmvExecuted: (prev.gmvExecuted || 0) + gmvStep,
-    netPnlDaily: (prev.netPnlDaily || 0) + pnlStep,
-    lastWibDate: wibDate,
-  };
-
-  const nextRollover = {
-    ...prevRollover,
-    ts: nowIso,
-    reserveLocked: (prevRollover.reserveLocked || 0) + pnlStep,
-  };
-
-  await env.CGM_KV.put("cutoff:state:latest", JSON.stringify(nextState));
-  await env.CGM_KV.put("capital:float:rollover", JSON.stringify(nextRollover));
-  await env.CGM_KV.put("ops:last_cron_utc", nowIso);
-  await env.CGM_KV.put("ops:last_cron_wib_date", wibDate);
-
-  return { nextState, nextRollover, nowIso };
-}
-
-export default {
-  async fetch(request, env) {
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      state.netPnlDaily = 0;
+      state.lastWibDate = todayWib;
+      state.ts = now.toISOString();
+      await env.CGM_KV.put(ROLLOVER_KEY, JSON.stringify(rollover));
+      await env.CGM_KV.put(STATE_KEY, JSON.stringify(state));
+      return;
     }
 
-    const url = new URL(request.url);
-
-    // 1. Endpoint baca untuk console-cgm.html di tablet
-    if (request.method === "GET" && url.pathname === "/api/v1/market/quotes") {
-      const latest = await env.CGM_KV.get("cutoff:state:latest");
-      const rollover = await env.CGM_KV.get("capital:float:rollover");
-      const lastCron = await env.CGM_KV.get("ops:last_cron_utc");
-
-      return jsonResponse({
-        ok: true,
-        source: "CLOUDFLARE_WORKER_KV",
-        lastCron,
-        state: latest ? JSON.parse(latest) : null,
-        rollover: rollover ? JSON.parse(rollover) : null,
-      });
-    }
-
-    // 2. Endpoint status KV
-    if (url.pathname === "/api/v1/ops/kv/status") {
-      const latest = await env.CGM_KV.get("cutoff:state:latest");
-      const rollover = await env.CGM_KV.get("capital:float:rollover");
-      const lastCron = await env.CGM_KV.get("ops:last_cron_utc");
-      return jsonResponse({ ok: true, latest, rollover, lastCron });
-    }
-
-    // 3. Endpoint sinkronisasi manual / eksternal dengan HMAC-SHA256
-    if (request.method === "PUT" && url.pathname === "/api/v1/ops/kv/cutoff-sync") {
-      const rawBody = await request.text();
-      const sig = request.headers.get("X-CGM-Signature-SHA256") || "";
-      const valid = await verifyHmacSha256(env.CGM_HMAC_SECRET, rawBody, sig);
-      if (!valid) {
-        return jsonResponse({ ok: false, error: "INVALID_SIGNATURE" }, 401);
-      }
-
-      const payload = JSON.parse(rawBody || "{}");
-      const entries = payload.kvEntries || {};
-      for (const [key, val] of Object.entries(entries)) {
-        await env.CGM_KV.put(key, JSON.stringify(val));
-      }
-      await env.CGM_KV.put("ops:last_sync_utc", new Date().toISOString());
-
-      return jsonResponse({ ok: true, syncedKeys: Object.keys(entries) });
-    }
-
-    return new Response("CGM V59 Worker OK", {
-      status: 200,
-      headers: CORS_HEADERS,
-    });
-  },
-
-  // Berjalan otomatis di latar belakang sesuai jadwal Cron Trigger Cloudflare
-  async scheduled(event, env) {
-    await runSimulationTick(env);
+    // Cron per menit ("*/1 * * * *"): heartbeat timestamp
+    state.ts = now.toISOString();
+    await env.CGM_KV.put(STATE_KEY, JSON.stringify(state));
   },
 };
-
-async function verifyHmacSha256(secret, rawBody, providedHex) {
-  if (!secret || !providedHex) return false;
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(rawBody));
-  const computed = Array.from(new Uint8Array(sigBuf))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  return timingSafeEqualHex(computed, providedHex.trim().toLowerCase());
-}
-
-function timingSafeEqualHex(a, b) {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
