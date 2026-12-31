@@ -7,9 +7,13 @@ jobs:
   backfill:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Push 8 minute buckets to Cloudflare Worker KV
         run: |
-          node -e '
+          node --input-type=module - <<'EOF'
           const url = "https://cgm-v59-ops-worker.anggara-carvey.workers.dev/api/v1/ledger/bucket";
           const rows = [
             { bucketKey: "2026-12-31T14:44", ts_wib: "2026-12-31 14:44 WIB", mode: "LIVE", unitsCount: 3, ticks: 20, liveTicks: 20, catchUpTicks: 0, sourceType: "LIVE", req: 26600, exec: 3980, blocked: 22620, grossRev: 912.83, upstreamCost: 826.15045, opex: 56.3417075, net6d: 30.3378425, settled2d: 30.35, delta: -0.012158 },
@@ -21,18 +25,18 @@ jobs:
             { bucketKey: "2026-12-31T14:38", ts_wib: "2026-12-31 14:38 WIB", mode: "LIVE", unitsCount: 3, ticks: 33, liveTicks: 33, catchUpTicks: 0, sourceType: "LIVE", req: 43890, exec: 7028, blocked: 36862, grossRev: 1583.395, upstreamCost: 1432.069175, opex: 98.36178625, net6d: 52.96403875, settled2d: 52.96, delta: 0.004039 },
             { bucketKey: "2026-12-31T14:37", ts_wib: "2026-12-31 14:37 WIB", mode: "LIVE", unitsCount: 3, ticks: 1445, liveTicks: 5, catchUpTicks: 1440, sourceType: "MIXED", req: 1921850, exec: 296695, blocked: 1625155, grossRev: 67646.52, upstreamCost: 61201.6398, opex: 4189.17213, net6d: 2255.70807, settled2d: 2255.71, delta: -0.00193 }
           ];
-          (async () => {
-            for (const bucket of rows) {
-              const r = await fetch(url, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ bucket })
-              });
-              const j = await r.json();
-              console.log(bucket.bucketKey, r.status, j);
-              if (!r.ok || !j.ok) process.exit(1);
-            }
-            const v = await fetch("https://cgm-v59-ops-worker.anggara-carvey.workers.dev/api/v1/ledger/24h");
-            console.log("VERIFY:", await v.text());
-          })();
-          '
+
+          for (const bucket of rows) {
+            const r = await fetch(url, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ bucket })
+            });
+            const text = await r.text();
+            console.log(bucket.bucketKey, r.status, text);
+            if (!r.ok) process.exit(1);
+          }
+
+          const v = await fetch("https://cgm-v59-ops-worker.anggara-carvey.workers.dev/api/v1/ledger/24h");
+          console.log("VERIFY:", await v.text());
+          EOF
