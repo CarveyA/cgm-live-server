@@ -1,0 +1,38 @@
+name: Backfill CGM Ledger 24h
+
+on:
+  workflow_dispatch:
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Push 8 minute buckets to Cloudflare Worker KV
+        run: |
+          node -e '
+          const url = "https://cgm-v59-ops-worker.anggara-carvey.workers.dev/api/v1/ledger/bucket";
+          const rows = [
+            { bucketKey: "2026-12-31T14:44", ts_wib: "2026-12-31 14:44 WIB", mode: "LIVE", unitsCount: 3, ticks: 20, liveTicks: 20, catchUpTicks: 0, sourceType: "LIVE", req: 26600, exec: 3980, blocked: 22620, grossRev: 912.83, upstreamCost: 826.15045, opex: 56.3417075, net6d: 30.3378425, settled2d: 30.35, delta: -0.012158 },
+            { bucketKey: "2026-12-31T14:43", ts_wib: "2026-12-31 14:43 WIB", mode: "LIVE", unitsCount: 3, ticks: 38, liveTicks: 38, catchUpTicks: 0, sourceType: "LIVE", req: 50540, exec: 8238, blocked: 42302, grossRev: 1859.445, upstreamCost: 1681.454925, opex: 115.69354875, net6d: 62.29652625, settled2d: 62.29, delta: 0.006526 },
+            { bucketKey: "2026-12-31T14:42", ts_wib: "2026-12-31 14:42 WIB", mode: "LIVE", unitsCount: 3, ticks: 49, liveTicks: 47, catchUpTicks: 2, sourceType: "MIXED", req: 65170, exec: 10399, blocked: 54771, grossRev: 2364.43, upstreamCost: 2138.97695, opex: 146.5444825, net6d: 78.9085675, settled2d: 78.9, delta: 0.008567 },
+            { bucketKey: "2026-12-31T14:41", ts_wib: "2026-12-31 14:41 WIB", mode: "LIVE", unitsCount: 3, ticks: 19, liveTicks: 19, catchUpTicks: 0, sourceType: "LIVE", req: 25270, exec: 3826, blocked: 21444, grossRev: 874.255, upstreamCost: 790.958075, opex: 54.14300125, net6d: 29.15392375, settled2d: 29.16, delta: -0.006076 },
+            { bucketKey: "2026-12-31T14:40", ts_wib: "2026-12-31 14:40 WIB", mode: "LIVE", unitsCount: 3, ticks: 30, liveTicks: 29, catchUpTicks: 1, sourceType: "MIXED", req: 39900, exec: 5823, blocked: 34077, grossRev: 1337.76, upstreamCost: 1210.7124, opex: 82.58094, net6d: 44.46666, settled2d: 44.46, delta: 0.00666 },
+            { bucketKey: "2026-12-31T14:39", ts_wib: "2026-12-31 14:39 WIB", mode: "LIVE", unitsCount: 3, ticks: 20, liveTicks: 20, catchUpTicks: 0, sourceType: "LIVE", req: 26600, exec: 4155, blocked: 22445, grossRev: 944.62, upstreamCost: 854.8013, opex: 58.382155, net6d: 31.436545, settled2d: 31.45, delta: -0.013455 },
+            { bucketKey: "2026-12-31T14:38", ts_wib: "2026-12-31 14:38 WIB", mode: "LIVE", unitsCount: 3, ticks: 33, liveTicks: 33, catchUpTicks: 0, sourceType: "LIVE", req: 43890, exec: 7028, blocked: 36862, grossRev: 1583.395, upstreamCost: 1432.069175, opex: 98.36178625, net6d: 52.96403875, settled2d: 52.96, delta: 0.004039 },
+            { bucketKey: "2026-12-31T14:37", ts_wib: "2026-12-31 14:37 WIB", mode: "LIVE", unitsCount: 3, ticks: 1445, liveTicks: 5, catchUpTicks: 1440, sourceType: "MIXED", req: 1921850, exec: 296695, blocked: 1625155, grossRev: 67646.52, upstreamCost: 61201.6398, opex: 4189.17213, net6d: 2255.70807, settled2d: 2255.71, delta: -0.00193 }
+          ];
+          (async () => {
+            for (const bucket of rows) {
+              const r = await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ bucket })
+              });
+              const j = await r.json();
+              console.log(bucket.bucketKey, r.status, j);
+              if (!r.ok || !j.ok) process.exit(1);
+            }
+            const v = await fetch("https://cgm-v59-ops-worker.anggara-carvey.workers.dev/api/v1/ledger/24h");
+            console.log("VERIFY:", await v.text());
+          })();
+          '
